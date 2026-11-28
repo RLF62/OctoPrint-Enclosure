@@ -1,3 +1,26 @@
+# Core One L Enclosure fork
+
+This is the complete, public fork of Vitor Henrique's archived OctoPrint-Enclosure plugin. The original history, branches, tags, documentation, and AGPLv3 license are preserved. The four modified plugin files include the earlier Core One L chamber temperature and heater changes, Pushover temperature threshold and sensor error alerts, and a GitHub update button in Enclosure settings. Pushover credentials remain in OctoPrint's local settings; they are not in this repository.
+
+## Install or recover the complete fork
+
+In OctoPrint Plugin Manager, install from this URL:
+
+`https://github.com/RLF62/OctoPrint-Enclosure/archive/refs/heads/master.zip`
+
+If an update replaced the Enclosure settings button, run this on the OctoPrint Pi when the printer is idle:
+
+```sh
+/opt/octopi/oprint/bin/python -m pip install --no-deps --force-reinstall https://github.com/RLF62/OctoPrint-Enclosure/archive/refs/heads/master.zip
+sudo systemctl restart octoprint
+```
+
+The command installs the entire customized plugin from this fork. It leaves the OctoPrint configuration in the user data directory. The Enclosure settings button currently checks the [Core One L update package](https://github.com/RLF62/octoprint-enclosure-core-one-l), which also has a command line restore tool with backup and idle checks. Use the fork command above to recover the complete plugin even if the button has disappeared.
+
+The archived upstream project and its original documentation follow below.
+
+---
+
 Find the plugin useful? Buy me a coffee
 [![Donate](https://img.shields.io/badge/Donate-PayPal-green.svg)](https://www.paypal.me/VitorHenrique/2)
 
