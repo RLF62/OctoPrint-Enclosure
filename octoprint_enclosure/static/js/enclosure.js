@@ -10,6 +10,12 @@ $(function () {
 
     self.rpi_outputs = ko.observableArray();
     self.rpi_inputs = ko.observableArray();
+    self.prusa_chamber_c = ko.observable(null);
+    self.prusa_chamber_display = ko.pureComputed(function () {
+      var c = self.prusa_chamber_c();
+      return c === null ? "Waiting for printer temperature" :
+        Number(c).toFixed(1) + " °C / " + (Number(c) * 1.8 + 32).toFixed(1) + " °F";
+    });
 
     self.settingsOpen = false;
 
@@ -162,6 +168,10 @@ $(function () {
         })
       }
 
+      if (data.hasOwnProperty("prusa_chamber_c")) {
+        self.prusa_chamber_c(data.prusa_chamber_c);
+      }
+
       if (data.hasOwnProperty("set_temperature")) {
         data.set_temperature.forEach(function (set_temperature) {
           var linked_temp_control = ko.utils.arrayFilter(self.rpi_outputs(), function (temp_control) {
@@ -280,6 +290,23 @@ $(function () {
     }
 
     self.bindFromSettings = function(){
+      self.settingsViewModel.settings.plugins.enclosure.rpi_outputs().forEach(function (output) {
+        if (output.temp_ctr_alert_margin === undefined) {
+          output.temp_ctr_alert_margin = ko.observable('off');
+        }
+        if (output.temp_ctr_alert_source === undefined) {
+          output.temp_ctr_alert_source = ko.observable('prusa_chamber');
+        }
+        if (output.temp_ctr_prusa_auto_lower === undefined) {
+          output.temp_ctr_prusa_auto_lower = ko.observable(false);
+        }
+        if (output.temp_ctr_prusa_adjust_offset === undefined) {
+          if (String(ko.unwrap(output.temp_ctr_alert_margin)).trim() === '0') {
+            output.temp_ctr_alert_margin('off');
+          }
+          output.temp_ctr_prusa_adjust_offset = ko.observable(1);
+        }
+      });
       self.rpi_outputs(self.settingsViewModel.settings.plugins.enclosure.rpi_outputs());
       self.rpi_inputs(self.settingsViewModel.settings.plugins.enclosure.rpi_inputs());
       self.use_sudo(self.settingsViewModel.settings.plugins.enclosure.use_sudo());
@@ -340,7 +367,7 @@ $(function () {
 
         $.ajax({
           url: self.buildPluginUrl("/setEnclosureTempHum"),
-          type: "GET",
+          type: "POST",
           dataType: "json",
           data: request,
           success: function (data) {         
@@ -400,6 +427,10 @@ $(function () {
         temp_ctr_new_set_value: ko.observable(""),
         temp_ctr_default_value: ko.observable(0),
         temp_ctr_max_temp: ko.observable(0),
+        temp_ctr_alert_margin: ko.observable('off'),
+        temp_ctr_alert_source: ko.observable('prusa_chamber'),
+        temp_ctr_prusa_auto_lower: ko.observable(false),
+        temp_ctr_prusa_adjust_offset: ko.observable(1),
         pwm_frequency: ko.observable(50),
         pwm_status: ko.observable(50),
         duty_cycle: ko.observable(0),
@@ -481,7 +512,7 @@ $(function () {
       var request = { set_temperature: 0, index_id: item.index_id() };
       $.ajax({
         url: self.buildPluginUrl("/setEnclosureTempHum"),
-        type: "GET",
+        type: "POST",
         dataType: "json",
         data: request,
         success: function (data) {
@@ -493,7 +524,7 @@ $(function () {
     self.clearGPIOMode = function () {
       $.ajax({
         url: self.buildPluginUrl("/clearGPIOMode"),
-        type: "GET",
+        type: "POST",
         dataType: "json",
         success: function (data) {
           new PNotify({
@@ -508,7 +539,7 @@ $(function () {
     self.getUpdateUI = function () {
       $.ajax({
         url: self.buildPluginUrl("/updateUI"),
-        type: "GET"
+        type: "POST"
       });
     };
 
@@ -520,7 +551,7 @@ $(function () {
       };
 
       $.ajax({
-        type: "GET",
+        type: "POST",
         dataType: "json",
         data: request,
         url: self.buildPluginUrl("/setIO"),
@@ -536,7 +567,7 @@ $(function () {
       };
 
       $.ajax({
-        type: "GET",
+        type: "POST",
         dataType: "json",
         data: request,
         url: self.buildPluginUrl("/sendGcodeCommand")
@@ -549,7 +580,7 @@ $(function () {
       };
 
       $.ajax({
-        type: "GET",
+        type: "POST",
         dataType: "json",
         data: request,
         url: self.buildPluginUrl("/sendShellCommand")
@@ -563,7 +594,7 @@ $(function () {
         "index_id": item.index_id()
       };
       $.ajax({
-        type: "GET",
+        type: "POST",
         dataType: "json",
         data: request,
         url: self.buildPluginUrl("/setAutoStartUp"),
@@ -579,7 +610,7 @@ $(function () {
         "index_id": item.index_id()
       };
       $.ajax({
-        type: "GET",
+        type: "POST",
         dataType: "json",
         data: request,
         url: self.buildPluginUrl("/setAutoShutdown"),
@@ -595,7 +626,7 @@ $(function () {
         "index_id": item.index_id()
       };
       $.ajax({
-        type: "GET",
+        type: "POST",
         dataType: "json",
         data: request,
         url: self.buildPluginUrl("/setFilamentSensor"),
@@ -620,7 +651,7 @@ $(function () {
       } else {
         var request = { new_duty_cycle: pwm_value, index_id: item.index_id() };
         $.ajax({
-          type: "GET",
+          type: "POST",
           dataType: "json",
           data: request,
           url: self.buildPluginUrl("/setPWM"),
@@ -653,7 +684,7 @@ $(function () {
         });
       } else {
         $.ajax({
-          type: "GET",
+          type: "POST",
           dataType: "json",
           data: {
             "index_id": index,
@@ -688,7 +719,7 @@ $(function () {
         });
       } else {
         $.ajax({
-          type: "GET",
+          type: "POST",
           dataType: "json",
           data: {
             "index_id": index,
@@ -701,6 +732,49 @@ $(function () {
           }
         });
       }
+    };
+
+    self.githubUpdateAvailable = ko.observable(false);
+    self.githubUpdateStatus = ko.observable("Check for the saved Core One L update");
+    self.checkGithubUpdate = function () {
+      self.githubUpdateStatus("Checking GitHub...");
+      OctoPrint.simpleApiCommand("enclosure", "checkGithubUpdate", {}).done(function (result) {
+        if (!result.success) {
+          self.githubUpdateStatus(result.message || "Check failed");
+          return;
+        }
+        self.githubUpdateAvailable(result.update_available);
+        self.githubUpdateStatus(result.update_available
+          ? "Update " + result.available + " available (installed: " + result.current + ")"
+          : "Up to date: " + result.available);
+      }).fail(function () {
+        self.githubUpdateStatus("Could not check GitHub");
+      });
+    };
+    self.installGithubUpdate = function () {
+      self.githubUpdateAvailable(false);
+      self.githubUpdateStatus("Installing saved Enclosure changes...");
+      OctoPrint.simpleApiCommand("enclosure", "installGithubUpdate", {}).done(function (result) {
+        self.githubUpdateStatus(result.message);
+        if (result.success && result.message.indexOf("restarting") >= 0) {
+          OctoPrint.system.executeCommand("core", "restart").done(function () {
+            self.githubUpdateStatus("OctoPrint restarting; refresh the page shortly");
+          }).fail(function () {
+            self.githubUpdateStatus("Update installed. Restart OctoPrint from its System menu.");
+          });
+        }
+      }).fail(function () {
+        self.githubUpdateStatus("Update request failed; see OctoPrint log");
+      });
+    };
+
+    self.testPushover = function () {
+      OctoPrint.simpleApiCommand("enclosure", "testPushover", {}).done(function (result) {
+        new PNotify({title: "Enclosure", text: result.message,
+                     type: result.success ? "success" : "error"});
+      }).fail(function () {
+        new PNotify({title: "Enclosure", text: "Test request failed", type: "error"});
+      });
     };
 
     self.isNumeric = function (n) {
