@@ -17,6 +17,9 @@ from datetime import datetime
 from datetime import timedelta
 import octoprint.util
 import requests
+import hashlib
+import tempfile
+import subprocess
 import inspect
 import threading
 import json
@@ -24,6 +27,10 @@ import copy
 from smbus2 import SMBus
 from .getPiTemp import PiTemp
 import struct
+import math
+import re
+from email.message import EmailMessage
+from email.utils import formatdate
 
 
 #Function that returns Boolean output state of the GPIO inputs / outputs
@@ -57,7 +64,7 @@ def CheckInputActiveLow(Input_Pull_Resistor):
 
 class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplatePlugin, octoprint.plugin.SettingsPlugin,
                       octoprint.plugin.AssetPlugin, octoprint.plugin.BlueprintPlugin,
-                      octoprint.plugin.EventHandlerPlugin):
+                      octoprint.plugin.EventHandlerPlugin, octoprint.plugin.SimpleApiPlugin):
     rpi_outputs = []
     rpi_inputs = []
     waiting_temperature = []
@@ -80,6 +87,14 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
         self.mqtt_root_topic = "octoprint/plugins/enclosure"
         self.mqtt_sensor_topic = self.mqtt_root_topic + "/" + "enclosure"
         self.mqtt_message = "{\"temperature\": 0, \"humidity\": 0}"
+        self._overtemp_alert_state = {}
+        self._sensor_alert_state = {}
+        self._prusa_chamber_c = None
+        self._prusa_chamber_at = 0
+        self._prusa_auto_adjusted = {}
+        self._prusa_adjustment_details = {}
+        self._prusa_receive_count = 0
+        self._prusa_status_at = None
   
     def start_timer(self):
         """
@@ -155,6 +170,14 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
         self.event_queue = []
         self.rpi_outputs_not_changed = []
         self.rpi_outputs = self._settings.get(["rpi_outputs"])
+        # Setpoints are runtime commands. Never re-arm a temperature control
+        # from its last saved value when OctoPrint restarts.
+        for output in self.rpi_outputs:
+            if output['output_type'] == 'temp_hum_control':
+                output['temp_ctr_set_value'] = (
+                    output.get('temp_ctr_default_value', 0)
+                    if output.get('temp_ctr_type') == 'cooler' and output.get('startup_with_server')
+                    else 0)
         self.rpi_inputs = self._settings.get(["rpi_inputs"])
         self.notifications = self._settings.get(["notifications"])
         self.generate_temp_hum_control_status()
@@ -583,7 +606,8 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
     """
 
     # ~~ Blueprintplugin mixin
-    @octoprint.plugin.BlueprintPlugin.route("/setEnclosureTempHum", methods=["GET"])
+    @octoprint.plugin.BlueprintPlugin.route("/setEnclosureTempHum", methods=["POST"])
+    @restricted_access
     def set_enclosure_temp_humidity_old(self):
         set_value = self.to_float(request.values["set_temperature"])
         index_id = self.to_int(request.values["index_id"])
@@ -594,12 +618,14 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
         self.handle_temp_hum_control()
         return jsonify(success=True)
 
-    @octoprint.plugin.BlueprintPlugin.route("/clearGPIOMode", methods=["GET"])
+    @octoprint.plugin.BlueprintPlugin.route("/clearGPIOMode", methods=["POST"])
+    @restricted_access
     def clear_gpio_mode_old(self):
         GPIO.cleanup()
         return jsonify(success=True)
 
-    @octoprint.plugin.BlueprintPlugin.route("/updateUI", methods=["GET"])
+    @octoprint.plugin.BlueprintPlugin.route("/updateUI", methods=["POST"])
+    @restricted_access
     def update_ui_requested_old(self):
         self.update_ui()
         return jsonify(success=True)
@@ -620,7 +646,8 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
                 gpio_status.append(dict(index_id=index, status=val, State=val2))
         return Response(json.dumps(gpio_status), mimetype='application/json')
 
-    @octoprint.plugin.BlueprintPlugin.route("/setIO", methods=["GET"])
+    @octoprint.plugin.BlueprintPlugin.route("/setIO", methods=["POST"])
+    @restricted_access
     def set_io_old(self):
         index = request.values["index_id"]
         value = True if request.values["status"] == 'true' else False
@@ -633,7 +660,8 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
                     self.write_gpio(self.to_int(rpi_output['gpio_pin']), val)
         return jsonify(success=True)
 
-    @octoprint.plugin.BlueprintPlugin.route("/sendShellCommand", methods=["GET"])
+    @octoprint.plugin.BlueprintPlugin.route("/sendShellCommand", methods=["POST"])
+    @restricted_access
     def send_shell_command_old(self):
         output_index = self.to_int(request.values["index_id"])
 
@@ -643,7 +671,8 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
         self.shell_command(command)
         return jsonify(success=True)
 
-    @octoprint.plugin.BlueprintPlugin.route("/setAutoStartUp", methods=["GET"])
+    @octoprint.plugin.BlueprintPlugin.route("/setAutoStartUp", methods=["POST"])
+    @restricted_access
     def set_auto_startup_old(self):
         index = request.values["index_id"]
         value = True if request.values["status"] == 'true' else False
@@ -659,7 +688,8 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
         self._settings.set(["rpi_outputs"], self.rpi_outputs)
         return jsonify(success=True)
 
-    @octoprint.plugin.BlueprintPlugin.route("/setAutoShutdown", methods=["GET"])
+    @octoprint.plugin.BlueprintPlugin.route("/setAutoShutdown", methods=["POST"])
+    @restricted_access
     def set_auto_shutdown_old(self):
         index = request.values["index_id"]
         value = True if request.values["status"] == 'true' else False
@@ -676,7 +706,8 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
         self._settings.set(["rpi_outputs"], self.rpi_outputs)
         return jsonify(success=True)
 
-    @octoprint.plugin.BlueprintPlugin.route("/setFilamentSensor", methods=["GET"])
+    @octoprint.plugin.BlueprintPlugin.route("/setFilamentSensor", methods=["POST"])
+    @restricted_access
     def set_filament_sensor_old(self):
         index = request.values["index_id"]
         value = True if request.values["status"] == 'true' else False
@@ -687,7 +718,8 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
         self._settings.set(["rpi_inputs"], self.rpi_inputs)
         return jsonify(success=True)
 
-    @octoprint.plugin.BlueprintPlugin.route("/setPWM", methods=["GET"])
+    @octoprint.plugin.BlueprintPlugin.route("/setPWM", methods=["POST"])
+    @restricted_access
     def set_pwm_old(self):
         set_value = self.to_int(request.values["new_duty_cycle"])
         index_id = self.to_int(request.values["index_id"])
@@ -698,14 +730,16 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
             self.write_pwm(gpio, set_value)
         return jsonify(success=True)
 
-    @octoprint.plugin.BlueprintPlugin.route("/sendGcodeCommand", methods=["GET"])
+    @octoprint.plugin.BlueprintPlugin.route("/sendGcodeCommand", methods=["POST"])
+    @restricted_access
     def requested_gcode_command_old(self):
         gpio_index = self.to_int(request.values["index_id"])
         rpi_output = [r_out for r_out in self.rpi_outputs if self.to_int(r_out['index_id']) == gpio_index].pop()
         self.send_gcode_command(rpi_output['gcode'])
         return jsonify(success=True)
 
-    @octoprint.plugin.BlueprintPlugin.route("/setNeopixel", methods=["GET"])
+    @octoprint.plugin.BlueprintPlugin.route("/setNeopixel", methods=["POST"])
+    @restricted_access
     def set_neopixel_old(self):
         """ set_neopixel method get request from octoprint and send the command to arduino or neopixel"""
         gpio_index = self.to_int(request.values["index_id"])
@@ -725,7 +759,8 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
 
         return jsonify(success=True)
 
-    @octoprint.plugin.BlueprintPlugin.route("/setLedstripColor", methods=["GET"])
+    @octoprint.plugin.BlueprintPlugin.route("/setLedstripColor", methods=["POST"])
+    @restricted_access
     def set_ledstrip_color_old(self):
         """ set_ledstrip_color method get request from octoprint and send the command to Open-Smart RGB LED Strip"""
         gpio_index = self.to_int(request.values["index_id"])
@@ -850,6 +885,7 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
     def check_enclosure_temp(self):
         try:
             sensor_data = []
+            self.temperature_sensor_data = sensor_data
             for sensor in list(filter(lambda item: item['input_type'] == 'temperature_sensor', self.rpi_inputs)):
                 temp, hum, airquality = self.get_sensor_data(sensor)
                 if  self._settings.get(["debug_temperature_log"]) is True:
@@ -867,6 +903,9 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
                     self.mqtt_sensor_topic = self.mqtt_root_topic + "/" + sensor['label']
                     self.mqtt_message = {"temperature":  temp, "humidity": hum}
                     self.mqtt_publish(self.mqtt_sensor_topic, self.mqtt_message)
+            if not sensor_data:
+                self.handle_temp_hum_control()
+                self.update_ui()
         except Exception as ex:
             self.log_error(ex)
 
@@ -934,10 +973,90 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
                         return
 
     def update_ui(self):
+        now = time.monotonic()
+        if self._prusa_status_at is None or now - self._prusa_status_at >= 60:
+            self._prusa_status_at = now
+            self._logger.info("Chamber monitor: received lines=%s; fresh chamber C=%s",
+                              self._prusa_receive_count, self.get_prusa_chamber_c())
         self.update_ui_outputs()
         self.update_ui_current_temperature()
         self.update_ui_set_temperature()
         self.update_ui_inputs()
+        self._plugin_manager.send_plugin_message(
+            self._identifier, dict(prusa_chamber_c=self.get_prusa_chamber_c()))
+
+    def capture_prusa_chamber(self, comm_instance, line, *args, **kwargs):
+        """Cache Prusa's C@ chamber reading without blocking the serial receive loop."""
+        self._prusa_receive_count += 1
+        if 'C@:' in line:
+            match = re.search(r'(?:^|\s)C@:\s*([+-]?\d+(?:\.\d+)?)', line)
+            if match:
+                value = float(match.group(1))
+                if math.isfinite(value) and 0 < value < 100:
+                    self._prusa_chamber_c = value
+                    self._prusa_chamber_at = time.monotonic()
+        return line
+
+    def get_prusa_chamber_c(self):
+        if self._prusa_chamber_c is None or time.monotonic() - self._prusa_chamber_at > 30:
+            return None
+        return self._prusa_chamber_c
+
+    def get_alert_temperature(self, output, linked_data):
+        if output.get('temp_ctr_alert_source', 'prusa_chamber') == 'linked_sensor':
+            if linked_data is None:
+                return None
+            return self.to_float(linked_data['temperature'])
+        value_c = self.get_prusa_chamber_c()
+        if value_c is None:
+            return None
+        sensor = next((item for item in self.rpi_inputs
+                       if item['index_id'] == output['linked_temp_sensor']), None)
+        return value_c * 1.8 + 32 if sensor and sensor.get('use_fahrenheit') else value_c
+
+    def auto_lower_heater_setpoint(self, output, linked_data, set_temperature):
+        """Keep lowering while above the margin; never raise the active target."""
+        identifier = output['index_id']
+        margin = self.get_overtemp_margin(output)
+        if not output.get('temp_ctr_prusa_auto_lower', False) or set_temperature <= 0 or margin is None:
+            self._prusa_auto_adjusted.pop(identifier, None)
+            self._prusa_adjustment_details.pop(identifier, None)
+            return set_temperature
+        previous_adjustment = self._prusa_auto_adjusted.get(identifier)
+        if previous_adjustment is not None and set_temperature != previous_adjustment:
+            # A manual or scheduled target change starts a new adjustment cycle.
+            self._prusa_auto_adjusted.pop(identifier, None)
+            self._prusa_adjustment_details.pop(identifier, None)
+        if linked_data is None:
+            return set_temperature
+        bme_temperature = self.to_float(linked_data['temperature'])
+        prusa_c = self.get_prusa_chamber_c()
+        if prusa_c is None or not math.isfinite(bme_temperature) or bme_temperature <= 0:
+            return set_temperature
+        sensor = next((item for item in self.rpi_inputs
+                       if item['index_id'] == output['linked_temp_sensor']), None)
+        prusa_temperature = prusa_c * 1.8 + 32 if sensor and sensor.get('use_fahrenheit') else prusa_c
+        if prusa_temperature <= set_temperature + margin:
+            return set_temperature
+        offset = self.to_float(output.get('temp_ctr_prusa_adjust_offset', 1))
+        if not math.isfinite(offset) or offset < 0:
+            return set_temperature
+        adjusted = round(bme_temperature - offset, 1)
+        if adjusted >= set_temperature or adjusted <= 0:
+            # Never raise the target because the two sensors disagree.
+            return set_temperature
+        output['temp_ctr_set_value'] = adjusted
+        self._prusa_auto_adjusted[identifier] = adjusted
+        self._prusa_adjustment_details[identifier] = dict(original=set_temperature,
+                                                        adjusted=adjusted, bme=bme_temperature, offset=offset,
+                                                        pending=True)
+        alert_state = self._overtemp_alert_state.get(identifier)
+        if alert_state is not None:
+            alert_state['set_temperature'] = adjusted
+        self.update_ui_set_temperature()
+        self._logger.warning("Prusa chamber %.1f above limit %.1f; lowered %s to BME280 %.1f minus %.1f degrees: %.1f",
+                             prusa_temperature, set_temperature + margin, output['label'], bme_temperature, offset, adjusted)
+        return adjusted
 
     def update_ui_current_temperature(self):
         self._plugin_manager.send_plugin_message(self._identifier, dict(sensor_data=self.temperature_sensor_data))
@@ -1095,7 +1214,7 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
     def handle_temperature_events(self):
         for temperature_alarm in [item for item in self.rpi_outputs if item['output_type'] == 'temperature_alarm']:
             set_temperature = self.to_float(temperature_alarm['alarm_set_temp'])
-            if int(set_temperature) is 0:
+            if int(set_temperature) == 0:
                 continue
             linked_data = [item for item in self.temperature_sensor_data if
                            item['index_id'] == temperature_alarm['linked_temp_sensor']].pop()
@@ -1431,8 +1550,10 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
 
     def handle_emc_linked_temperature(self):
         try:
-            for pwm_output in list(filter(lambda item: item['output_type'] == 'emc',
-                                          self.rpi_outputs)):
+            emc_outputs = [output for output in self.rpi_outputs if output['output_type'] == 'emc']
+            if not emc_outputs:
+                return
+            for pwm_output in emc_outputs:
                 if self._printer.is_printing():
                     index_id = self.to_int(pwm_output['index_id'])
                     linked_id = self.to_int(pwm_output['linked_temp_sensor'])
@@ -1461,7 +1582,7 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
             cmd = [sys.executable, script, str(int(calculated_duty))]
             if self._settings.get(["use_sudo"]):
                 cmd.insert(0, "sudo")
-            self._logger.info("Calculated fan speed is ", calculated_duty)
+            self._logger.info("Calculated fan speed is %s", calculated_duty)
             stdout = Popen(cmd, stdout=PIPE, stderr=PIPE, universal_newlines=True)
             output, errors = stdout.communicate()
             if self._settings.get(["debug_temperature_log"]) is True:
@@ -1535,18 +1656,38 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
 
                 if set_temperature == 0:
                     current_status = False
+                    self._overtemp_alert_state.pop(temp_hum_control['index_id'], None)
+                    for kind in ('linked', 'prusa'):
+                        self._sensor_alert_state.pop((temp_hum_control['index_id'], kind), None)
+                    self._prusa_auto_adjusted.pop(temp_hum_control['index_id'], None)
+                    self._prusa_adjustment_details.pop(temp_hum_control['index_id'], None)
                 else:
                     linked_data = self.get_linked_temp_sensor_data(linked_id)
-
                     control_type = str(temp_hum_control['temp_ctr_type'])
 
-                    if control_type == 'dehumidifier':
-                        current_value = self.to_float(linked_data['humidity'])
-                        temp_deadband = 0
-                    else:
-                        current_value = self.to_float(linked_data['temperature'])
+                    if control_type == 'heater':
+                        set_temperature = self.auto_lower_heater_setpoint(
+                            temp_hum_control, linked_data, set_temperature)
+                        alert_temperature = self.get_alert_temperature(temp_hum_control, linked_data)
+                        if alert_temperature is not None:
+                            self.check_overtemp_alert(temp_hum_control, set_temperature, alert_temperature)
 
-                    if control_type == 'cooler' or control_type == 'dehumidifier':
+                    if control_type == 'heater':
+                        self.check_heater_sensor_alerts(temp_hum_control, linked_data)
+                    if linked_data is None:
+                        # A missing reading must never cause the heater to turn on.
+                        current_status = False
+                        current_value = None
+                    else:
+                        key = 'humidity' if control_type == 'dehumidifier' else 'temperature'
+                        current_value = self.to_float(linked_data[key])
+
+                    if current_value is not None and control_type == 'dehumidifier':
+                        temp_deadband = 0
+
+                    if current_value is None:
+                        pass
+                    elif control_type == 'cooler' or control_type == 'dehumidifier':
                         if current_value <= set_temperature and current_value >= (set_temperature - temp_deadband):
                             current_status = previous_status
                         elif current_value < set_temperature:
@@ -1561,7 +1702,7 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
                         else:
                             current_status = True
 
-                    if control_type == 'heater' and max_temp > 0.0 and max_temp < current_value:
+                    if control_type == 'heater' and current_value is not None and max_temp > 0.0 and max_temp < current_value:
                         self._logger.debug("Maximum temperature reached for temperature control %s",
                                 temp_hum_control['index_id'])
                         temp_hum_control['temp_ctr_set_value'] = 0
@@ -1594,6 +1735,89 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
                             control_status['status'] = current_status
         except Exception as ex:
             self.log_error(ex)
+
+    def get_overtemp_margin(self, output):
+        value = output.get('temp_ctr_alert_margin', 'off')
+        if value is None or str(value).strip().lower() in ('', 'off', 'none'):
+            return None
+        try:
+            margin = float(value)
+            if margin == 0 and 'temp_ctr_prusa_adjust_offset' not in output:
+                # Preserve the old zero-means-disabled configuration until saved.
+                return None
+            return margin if math.isfinite(margin) and margin >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def check_overtemp_alert(self, output, set_temperature, current_value):
+        """Send one alert per overtemperature excursion, per heater."""
+        identifier = output['index_id']
+        margin = self.get_overtemp_margin(output)
+        if margin is None or not math.isfinite(current_value):
+            self._overtemp_alert_state.pop(identifier, None)
+            return
+        adjustment = self._prusa_adjustment_details.get(identifier)
+        if adjustment and set_temperature == adjustment['adjusted']:
+            trigger_target = adjustment['original'] if adjustment.get('pending') else set_temperature
+            adjustment['pending'] = False
+        else:
+            adjustment = None
+            trigger_target = set_temperature
+        threshold = trigger_target + margin
+        source = output.get('temp_ctr_alert_source', 'prusa_chamber')
+        state = self._overtemp_alert_state.get(identifier)
+        if (state is None or state['set_temperature'] != set_temperature or
+                state['margin'] != margin or state.get('source') != source):
+            state = {'set_temperature': set_temperature, 'margin': margin,
+                     'source': source, 'alerted': False, 'last_attempt': None}
+            self._overtemp_alert_state[identifier] = state
+        if current_value <= threshold:
+            state['alerted'] = False
+            state['last_attempt'] = None
+        elif not state['alerted'] and (state['last_attempt'] is None or
+                                       time.monotonic() - state['last_attempt'] >= 60):
+            state['last_attempt'] = time.monotonic()
+            unit = 'F' if next((sensor.get('use_fahrenheit', False) for sensor in self.rpi_inputs
+                                if sensor['index_id'] == output['linked_temp_sensor']), False) else 'C'
+            message = ("Enclosure HIGH TEMPERATURE: {label}: {actual:g} °{unit}; "
+                       "set {setpoint:g} °{unit}; alert limit {limit:g} °{unit}"
+                       .format(label=output['label'], actual=current_value, unit=unit,
+                               setpoint=trigger_target, limit=threshold))
+            if adjustment:
+                message += ("; target adjusted to {adjusted:g} °{unit} "
+                            "(BME280 {bme:g} °{unit} minus {offset:g} degrees)"
+                            .format(unit=unit, **adjustment))
+            self._logger.warning(message)
+            state['alerted'] = self.send_notification(message) is True
+
+    def check_heater_sensor_alerts(self, output, linked_data):
+        """Alert after three missing readings while an active heater needs the sensor."""
+        identifier = output['index_id']
+        if self.to_float(output.get('temp_ctr_set_value', 0)) <= 0:
+            for key in ((identifier, 'linked'), (identifier, 'prusa')):
+                self._sensor_alert_state.pop(key, None)
+            return
+        missing = {
+            'linked': linked_data is None,
+            'prusa': (output.get('temp_ctr_alert_source', 'prusa_chamber') == 'prusa_chamber'
+                      and self.get_overtemp_margin(output) is not None
+                      and self.get_prusa_chamber_c() is None),
+        }
+        for kind, absent in missing.items():
+            key = (identifier, kind)
+            if not absent:
+                self._sensor_alert_state.pop(key, None)
+                continue
+            state = self._sensor_alert_state.setdefault(key, {'count': 0, 'sent': False, 'attempt': 0})
+            state['count'] += 1
+            now = time.monotonic()
+            if state['count'] >= 3 and not state['sent'] and now - state['attempt'] >= 60:
+                state['attempt'] = now
+                source = 'linked enclosure sensor' if kind == 'linked' else 'Prusa chamber reading'
+                message = ("Enclosure SENSOR ERROR: {label}: {source} missing while heater target is active"
+                           .format(label=output['label'], source=source))
+                self._logger.warning(message)
+                state['sent'] = self.send_notification(message) is True
 
     def log_error(self, ex):
         template = "An exception of type {0} occurred on {1}. Arguments:\n{2!r}"
@@ -1981,38 +2205,122 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
     def send_notification(self, message):
         try:
             provider = self._settings.get(["notification_provider"])
+            if provider == 'pushover':
+                token = self._settings.global_get(["plugins", "pushover", "token"])
+                user = self._settings.global_get(["plugins", "pushover", "user_key"])
+                device = self._settings.global_get(["plugins", "pushover", "device"])
+                if not token or not user:
+                    self._logger.warning("Configure the installed Pushover plugin first")
+                    return False
+                payload = dict(token=token, user=user, message=message,
+                               title="Core One L Enclosure", priority=1)
+                if device:
+                    payload["device"] = device
+                try:
+                    response = requests.post("https://api.pushover.net/1/messages.json",
+                                             data=payload, timeout=5)
+                    accepted = response.status_code == 200 and response.json().get("status") == 1
+                    if not accepted:
+                        self._logger.warning("Pushover notification rejected (HTTP %s)",
+                                             response.status_code)
+                    return accepted
+                except (requests.exceptions.RequestException, ValueError) as exc:
+                    self._logger.warning("Pushover notification failed: %s", type(exc).__name__)
+                    return False
+            if provider == 'octotext':
+                helpers = self._plugin_manager.get_helpers("OctoText", "send_email")
+                if not helpers or "send_email" not in helpers:
+                    self._logger.warning("OctoText is not enabled or does not provide its send_email helper")
+                    return False
+                email_message = EmailMessage()
+                email_message["Subject"] = "Enclosure notification"
+                email_message["Date"] = formatdate(localtime=True)
+                email_message.set_content(message, charset="utf-8")
+                # OctoText fills in its configured sender and phone recipient.
+                result = helpers["send_email"](command="OctoText", data=email_message)
+                if result is not True:
+                    self._logger.warning("OctoText did not accept the enclosure notification")
+                    return False
+                return True
             if provider == 'ifttt':
                 event = self._settings.get(["notification_event_name"])
                 api_key = self._settings.get(["notification_api_key"])
-                self._logger.debug("Sending notification to: %s with msg: %s with key: %s", provider, message,
-                        api_key)
+                self._logger.debug("Sending notification to %s: %s", provider, message)
                 try:
                     res = self.ifttt_notification(message, event, api_key)
-                except requests.exceptions.ConnectionError:
-                    self._logger.info("Error: Could not connect to IFTTT")
-                except requests.exceptions.HTTPError:
-                    self._logger.info("Error: Received invalid response")
-                except requests.exceptions.Timeout:
-                    self._logger.info("Error: Request timed out")
-                except requests.exceptions.TooManyRedirects:
-                    self._logger.info("Error: Too many redirects")
                 except requests.exceptions.RequestException as reqe:
-                    self._logger.info("Error: {e}".format(e=reqe))
+                    self._logger.warning("IFTTT notification failed: %s", type(reqe).__name__)
+                    return False
                 if res.status_code != requests.codes['ok']:
-                    try:
-                        j = res.json()
-                    except ValueError:
-                        self._logger.info('Error: Could not parse server response. Event not sent')
-                    for err in j['errors']:
-                        self._logger.info('Error: {}'.format(err['message']))
+                    self._logger.warning("IFTTT notification returned HTTP %s", res.status_code)
+                    return False
+                return True
+            return False
         except Exception as ex:
             self.log_error(ex)
-            pass
+            return False
 
     def ifttt_notification(self, message, event, api_key):
         url = "https://maker.ifttt.com/trigger/{e}/with/key/{k}/".format(e=event, k=api_key)
         payload = {'value1': message}
-        return requests.post(url, data=payload)
+        return requests.post(url, data=payload, timeout=5)
+
+    def is_api_adminonly(self):
+        return True
+
+    def get_api_commands(self):
+        return dict(testPushover=[], checkGithubUpdate=[], installGithubUpdate=[])
+
+    def check_core_one_github_update(self):
+        base = "https://raw.githubusercontent.com/RLF62/octoprint-enclosure-core-one-l/main/"
+        response = requests.get(base + "update.json", timeout=8)
+        response.raise_for_status()
+        manifest = response.json()
+        version = manifest.get("version", "")
+        digest = manifest.get("installer_sha256", "")
+        if not re.fullmatch(r"\d{4}\.\d{2}\.\d{2}\.\d+", version):
+            raise ValueError("Invalid update version")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Invalid installer digest")
+        marker = os.path.join(os.path.dirname(__file__), ".core_one_patch_version")
+        current = open(marker).read().strip() if os.path.isfile(marker) else "not installed"
+        return base, manifest, current
+
+    def on_api_command(self, command, data):
+        if command in ("checkGithubUpdate", "installGithubUpdate"):
+            try:
+                base, manifest, current = self.check_core_one_github_update()
+                version = manifest["version"]
+                if command == "checkGithubUpdate":
+                    return jsonify(success=True, current=current, available=version,
+                                   update_available=current != version)
+                if self._printer.is_printing() or self._printer.is_paused():
+                    return jsonify(success=False, message="Stop the print before installing an update")
+                if current == version:
+                    return jsonify(success=True, message="Already on the latest Enclosure update")
+                response = requests.get(base + "restore.py", timeout=10)
+                response.raise_for_status()
+                if hashlib.sha256(response.content).hexdigest() != manifest["installer_sha256"]:
+                    raise ValueError("Installer digest does not match update manifest")
+                with tempfile.TemporaryDirectory(prefix="enclosure-update-") as folder:
+                    script = os.path.join(folder, "restore.py")
+                    with open(script, "wb") as handle:
+                        handle.write(response.content)
+                    result = subprocess.run([sys.executable, script, "--apply", "--no-restart"],
+                                            capture_output=True, text=True, timeout=45)
+                    if result.returncode:
+                        self._logger.warning("Enclosure update failed: %s", result.stderr[-600:])
+                        return jsonify(success=False, message="Update failed; see OctoPrint log")
+                return jsonify(success=True, message="Enclosure update installed; restarting OctoPrint")
+            except Exception as exc:
+                self._logger.warning("Enclosure GitHub update failed: %s", type(exc).__name__)
+                return jsonify(success=False, message="Could not install update; see OctoPrint log")
+        if command == "testPushover":
+            if self._settings.get(["notification_provider"]) != "pushover":
+                return jsonify(success=False, message="Select Pushover and save settings first")
+            success = self.send_notification("Core One L Enclosure: test notification")
+            return jsonify(success=success, message=("Test sent" if success else
+                                                      "Pushover send failed; check OctoPrint log"))
 
     # ~~ EventPlugin mixin
     def on_event(self, event, payload):
@@ -2159,8 +2467,6 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
                     neopixel_direct = rpi_output['output_type'] == 'neopixel_direct'
                     self.send_neopixel_command(self.to_int(rpi_output['gpio_pin']), led_count, led_brightness, red,
                                                green, blue, address, neopixel_direct, index_id)
-                if rpi_output['output_type'] == 'temp_hum_control':
-                    rpi_output['temp_ctr_set_value'] = rpi_output['temp_ctr_default_value']
 
     def schedule_auto_startup_outputs(self, rpi_output, delay_seconds):
         sufix = 'auto_startup'
@@ -2301,9 +2607,17 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
 
     # ~~ SettingsPlugin mixin
     def on_settings_save(self, data):
+        active_targets = {
+            (output['index_id'], output.get('temp_ctr_type')): output.get('temp_ctr_set_value', 0)
+            for output in self.rpi_outputs if output['output_type'] == 'temp_hum_control'
+        }
         outputsBeforeSave = self.get_output_list()
         octoprint.plugin.SettingsPlugin.on_settings_save(self, data)
         self.rpi_outputs = self._settings.get(["rpi_outputs"])
+        for output in self.rpi_outputs:
+            if output['output_type'] == 'temp_hum_control':
+                key = (output['index_id'], output.get('temp_ctr_type'))
+                output['temp_ctr_set_value'] = active_targets.get(key, 0)
         self.rpi_inputs = self._settings.get(["rpi_inputs"])
         self.notifications = self._settings.get(["notifications"])
         outputsAfterSave = self.get_output_list()
@@ -2321,6 +2635,8 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
         self.setup_gpio()
         self.configure_gpio()
         self.generate_temp_hum_control_status()
+
+        self.update_ui_set_temperature()
 
     def get_settings_defaults(self):
         return dict(rpi_outputs=[], rpi_inputs=[],
@@ -2410,7 +2726,18 @@ class EnclosurePlugin(octoprint.plugin.StartupPlugin, octoprint.plugin.TemplateP
                     comm_instance._log("Setting TEMP/HUM control output %s to value %s" % (index_id, set_value))
                     return
 
-    def get_graph_data(self, comm, parsed_temps):
+    def get_graph_data(self, comm, parsed_temps, *args, **kwargs):
+        # Read the actual printer chamber before adding Enclosure graph sensors.
+        # This receive callback provides fresh data, unlike polling a cached API.
+        chamber = parsed_temps.get('C', parsed_temps.get('chamber'))
+        if chamber is not None:
+            try:
+                value = float(chamber[0])
+                if math.isfinite(value) and 0 < value < 100:
+                    self._prusa_chamber_c = value
+                    self._prusa_chamber_at = time.monotonic()
+            except (TypeError, ValueError, IndexError):
+                pass
         for sensor in list(filter(lambda item: item['input_type'] == 'temperature_sensor', self.rpi_inputs)):
             if sensor["show_graph_temp"]:
                 parsed_temps[str(sensor["label"])] = (sensor['temp_sensor_temp'], None)
@@ -2431,6 +2758,7 @@ def __plugin_load__():
     global __plugin_hooks__
     __plugin_hooks__ = {
         "octoprint.comm.protocol.gcode.queuing"       : __plugin_implementation__.hook_gcode_queuing,
+        "octoprint.comm.protocol.gcode.received"      : (__plugin_implementation__.capture_prusa_chamber, -100),
         "octoprint.plugin.softwareupdate.check_config": __plugin_implementation__.get_update_information,
         "octoprint.comm.protocol.temperatures.received": (__plugin_implementation__.get_graph_data, 1)
     }
