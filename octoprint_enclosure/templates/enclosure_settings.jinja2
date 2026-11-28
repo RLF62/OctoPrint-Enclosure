@@ -412,7 +412,7 @@
       <label class="control-label">{{ _('Default Value') }}</label>
       <div class="controls">
         <input type="text" class="input-block-level" data-bind="value: temp_ctr_default_value">
-        <span class="help-inline">Default temperature / humidity that temperature control will be set when the print starts or the server starts.</span>
+        <span class="help-inline">Default temperature / humidity applied when a print starts if Auto Startup is enabled. Restarting the server leaves temperature control off.</span>
       </div>
     </div>
     <!-- /ko -->
@@ -432,6 +432,33 @@
         <input type="text" class="input-block-level" data-bind="value: temp_ctr_max_temp">
         <span class="help-inline">Maximun temperature that the enclosure should reach, if this temperature is hit, the heater will be disabled until
           it's set temperature is set again.</span>
+      </div>
+    </div>
+    <div class="control-group">
+      <label class="control-label">{{ _('Text alert above set temperature') }}</label>
+      <div class="controls">
+        <input type="text" class="input-block-level" data-bind="value: temp_ctr_alert_margin" placeholder="off or degrees">
+        <span class="help-inline">Enter off (or none) to disable alerts and automatic adjustment. A number sets the degrees above the active target for both features; 0 triggers when Prusa exceeds the target. Select OctoText as Notification Provider. Units match the linked BME280 sensor (°C or °F).</span>
+      </div>
+    </div>
+    <div class="control-group">
+      <label class="control-label">{{ _('Text alert temperature source') }}</label>
+      <div class="controls">
+        <select data-bind="value: temp_ctr_alert_source">
+          <option value="prusa_chamber">Prusa chamber (C@ serial reading)</option>
+          <option value="linked_sensor">Linked sensor (BME280)</option>
+        </select>
+        <span class="help-inline">The Prusa reading must be received within the last 30 seconds; the alert does not silently switch to the BME280 if the printer disconnects. Heater control still uses its linked sensor.</span>
+      </div>
+    </div>
+    <div class="control-group">
+      <label class="control-label">{{ _('Lower set temperature using Prusa chamber') }}</label>
+      <div class="controls">
+        <label class="checkbox"><input type="checkbox" data-bind="checked: temp_ctr_prusa_auto_lower"> {{ _('Enable continuous downward adjustment') }}</label>
+        <span class="help-inline">When fresh Prusa chamber readings exceed the current target plus the margin above, keep lowering the target to the BME280 reading minus the offset below whenever that value is lower. The target never increases automatically. One text is sent per overtemperature excursion.</span>
+        <label>{{ _('Degrees below BME280 after adjustment') }}</label>
+        <input type="number" min="0" step="0.1" data-bind="value: temp_ctr_prusa_adjust_offset">
+        <span class="help-inline">1 sets BME280 minus 1 degree; 0 sets the BME280 reading itself. The text alert includes the adjusted target.</span>
       </div>
     </div>
     <!-- /ko -->
@@ -1016,10 +1043,29 @@
         <div class="controls">
           <select data-bind="value: settingsViewModel.settings.plugins.enclosure.notification_provider">
             <option value="disabled">Disabled</option>
+            <option value="octotext">OctoText (existing phone text setup)</option>
+            <option value="pushover">Pushover (uses the configured Pushover plugin)</option>
             <option value="ifttt">IFTTT</option>
           </select>
         </div>
       </div>
+      <div class="control-group">
+        <label class="control-label">Core One L updates</label>
+        <div class="controls">
+          <button type="button" class="btn" data-bind="click: checkGithubUpdate">Check GitHub Update</button>
+          <button type="button" class="btn btn-primary" data-bind="click: installGithubUpdate, enable: githubUpdateAvailable">Install Update &amp; Restart</button>
+          <span class="help-inline" data-bind="text: githubUpdateStatus"></span>
+          <p class="help-block">Checks the public RLF62/octoprint-enclosure-core-one-l repository. Keeps your Enclosure settings and backs up the four customized plugin files.</p>
+        </div>
+      </div>
+      <!-- ko if: ($root.settingsViewModel.settings.plugins.enclosure.notification_provider() == "pushover") -->
+      <div class="control-group">
+        <div class="controls">
+          <button type="button" class="btn" data-bind="click: testPushover">Send Test Pushover</button>
+          <span class="help-inline">Uses the existing OctoPrint Pushover token, user and device. Save settings before testing. The heater high temperature and active heater sensor failure alerts use this provider.</span>
+        </div>
+      </div>
+      <!-- /ko -->
       <!-- ko if: ($root.settingsViewModel.settings.plugins.enclosure.notification_provider() == "ifttt")  -->
       <div class="control-group">
         <label class="control-label">{{ _('Event Name') }}</label>
