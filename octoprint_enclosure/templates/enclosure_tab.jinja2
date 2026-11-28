@@ -1,5 +1,7 @@
 <!-- <pre data-bind="text: ko.toJSON($root.rpi_outputs(), null, 2)"></pre> -->
 
+<div class="alert alert-info">Prusa chamber: <strong data-bind="text: prusa_chamber_display"></strong></div>
+
 <!-- ko if: ($root.rpi_inputs_temperature_sensors().length > 0)  -->
 <div class="row-fluid">
     <h4>Temperature</h4>
